@@ -2,3 +2,13 @@ __pycache__/
 *.py[cod]
 .venv/
 synthetic_test_outputs/
+
+# Local medical image data and generated outputs.
+# Keep DICOM / patient data off GitHub.
+Input_Tomo/
+Output_Topo/
+*.dcm
+*.dicom
+
+# macOS metadata
+.DS_Store

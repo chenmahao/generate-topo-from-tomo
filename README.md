@@ -48,6 +48,12 @@ python reconstruct_topogram.py \
   --method attenuation
 ```
 
+The PNG output is an 8-bit display image. The DICOM output preserves the
+projection values as 16-bit pixels with `RescaleSlope` and `RescaleIntercept`.
+Use `--method mean` or `--method mip` when you want DICOM pixel measurements in
+CT-derived HU. The `attenuation` method stores line-integral attenuation values,
+not HU.
+
 Generate a lateral topogram:
 
 ```bash

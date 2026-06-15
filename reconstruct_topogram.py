@@ -538,6 +538,48 @@ def _save_png(image: np.ndarray, output_path: Path) -> None:
         ) from exc
 
 
+def _dicom_ds(value: float) -> str:
+    """Format a DICOM DS value while staying within the 16-character limit."""
+
+    return f"{float(value):.8g}"
+
+
+def _quantize_for_dicom(
+    values: np.ndarray,
+    method: str,
+) -> tuple[np.ndarray, float, float, str]:
+    """
+    Convert floating projection values to signed 16-bit pixels plus rescale.
+
+    Mean and MIP projections are CT-derived HU maps, so keep a direct
+    stored-value-to-HU mapping whenever possible. Other projection types are
+    quantitative derived maps and use a linear rescale to preserve decimals.
+    """
+
+    arr = np.asarray(values, dtype=np.float32)
+    arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+    method_key = method.lower()
+
+    if method_key in ("mean", "mip"):
+        rounded = np.rint(arr)
+        if float(np.min(rounded)) >= -32768.0 and float(np.max(rounded)) <= 32767.0:
+            return rounded.astype(np.int16), 1.0, 0.0, "HU"
+
+    min_value = float(np.min(arr))
+    max_value = float(np.max(arr))
+    if max_value <= min_value:
+        return np.zeros(arr.shape, dtype=np.int16), 1.0, min_value, "HU" if method_key in ("mean", "mip") else "US"
+
+    stored_min = -32768.0
+    stored_max = 32767.0
+    slope = (max_value - min_value) / (stored_max - stored_min)
+    intercept = min_value - stored_min * slope
+    stored = np.rint((arr - intercept) / slope)
+    stored = np.clip(stored, stored_min, stored_max)
+    rescale_type = "HU" if method_key in ("mean", "mip") else "US"
+    return stored.astype(np.int16), float(slope), float(intercept), rescale_type
+
+
 def _copy_patient_tags(source, target) -> None:
     for tag in (
         "PatientName",
@@ -578,7 +620,7 @@ def _save_secondary_capture(
     ds.is_implicit_VR = False
     ds.SOPClassUID = SecondaryCaptureImageStorage
     ds.SOPInstanceUID = file_meta.MediaStorageSOPInstanceUID
-    ds.Modality = "OT"
+    ds.Modality = getattr(source_dataset, "Modality", "OT")
     ds.ConversionType = "WSD"
     ds.SeriesInstanceUID = generate_uid()
     ds.InstanceNumber = 1
@@ -593,24 +635,43 @@ def _save_secondary_capture(
     if not hasattr(ds, "StudyInstanceUID"):
         ds.StudyInstanceUID = generate_uid()
 
-    ds.ImageType = ["DERIVED", "SECONDARY", "SIMULATED_TOPOGRAM"]
-    ds.Rows, ds.Columns = image.shape
+    pixel_source = projection.image if projection is not None else image
+    if projection is not None:
+        pixel_data, slope, intercept, rescale_type = _quantize_for_dicom(
+            pixel_source, projection.method
+        )
+    else:
+        pixel_data = np.asarray(image, dtype=np.uint8)
+        slope, intercept, rescale_type = 1.0, 0.0, "US"
+
+    ds.ImageType = ["DERIVED", "SECONDARY", "TOPOGRAM"]
+    ds.Rows, ds.Columns = pixel_data.shape
     ds.SamplesPerPixel = 1
     ds.PhotometricInterpretation = "MONOCHROME2"
-    ds.BitsAllocated = 8
-    ds.BitsStored = 8
-    ds.HighBit = 7
-    ds.PixelRepresentation = 0
+    ds.BitsAllocated = 16 if pixel_data.dtype == np.int16 else 8
+    ds.BitsStored = ds.BitsAllocated
+    ds.HighBit = ds.BitsStored - 1
+    ds.PixelRepresentation = 1 if pixel_data.dtype == np.int16 else 0
+    ds.RescaleSlope = _dicom_ds(slope)
+    ds.RescaleIntercept = _dicom_ds(intercept)
+    ds.RescaleType = rescale_type
+    ds.SmallestImagePixelValue = int(np.min(pixel_data))
+    ds.LargestImagePixelValue = int(np.max(pixel_data))
     if projection is not None:
         ds.SeriesDescription = f"Simulated {projection.view} topogram ({projection.method})"
-        ds.PixelSpacing = [f"{projection.spacing[0]:.6g}", f"{projection.spacing[1]:.6g}"]
+        ds.PixelSpacing = [_dicom_ds(projection.spacing[0]), _dicom_ds(projection.spacing[1])]
+        low, high = np.percentile(np.asarray(pixel_source, dtype=np.float32), [0.5, 99.5])
+        if np.isfinite(low) and np.isfinite(high) and high > low:
+            ds.WindowCenter = _dicom_ds((float(low) + float(high)) / 2.0)
+            ds.WindowWidth = _dicom_ds(float(high) - float(low))
         ds.DerivationDescription = (
-            "Simulated topogram / DRR-like projection from reconstructed CT slices; "
-            "not a scanner-acquired low-dose topogram."
+            "Quantitative simulated topogram / DRR-like projection from reconstructed CT "
+            "slices. Mean and MIP pixel values are CT-derived HU after applying rescale; "
+            "attenuation pixel values are line-integral attenuation after applying rescale."
         )
     else:
         ds.SeriesDescription = "Simulated topogram"
-    ds.PixelData = np.ascontiguousarray(image.astype(np.uint8)).tobytes()
+    ds.PixelData = np.ascontiguousarray(pixel_data).tobytes()
     ds.save_as(str(output_path), write_like_original=False)
 
 
